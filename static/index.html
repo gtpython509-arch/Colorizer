@@ -548,33 +548,30 @@
 
       const formData = new FormData();
       formData.append("file", selectedFile);
-      formData.append("face_enhancer_model", "gfpgan_1.4");
-      formData.append("face_enhancer_blend", "80");
-      formData.append("colorize", isAllInOne ? "true" : "false");
-      formData.append("vibrance_boost", isAllInOne ? "true" : "false");
-      formData.append("beauty_retouch", isAllInOne ? "true" : "false");
-      formData.append("upscale", isAllInOne ? "true" : "false");
-      formData.append("response_format", "json");
 
       try {
+        const startTime = performance.now();
         const response = await fetch("/api/v1/enhance/photo", {
           method: "POST",
           body: formData,
         });
 
-        const data = await response.json();
-
         if (!response.ok) {
-          throw new Error(data.detail?.message || data.detail || (typeof data.detail === "object" ? JSON.stringify(data.detail) : "Enhancement failed."));
+          const data = await response.json().catch(() => ({}));
+          throw new Error(data.detail?.message || data.detail || data.message || "Enhancement failed.");
         }
+
+        const blob = await response.blob();
+        const imageUrl = URL.createObjectURL(blob);
+        const elapsed = ((performance.now() - startTime) / 1000).toFixed(1);
 
         statusBox.style.display = "none";
         resultsContainer.style.display = "flex";
 
-        document.getElementById('imgAfter').src = data.download_url + "?t=" + Date.now();
-        document.getElementById('downloadBtn').href = data.download_url;
+        document.getElementById('imgAfter').src = imageUrl;
+        document.getElementById('downloadBtn').href = imageUrl;
         document.getElementById('downloadBtn').download = "enhanced_" + selectedFile.name;
-        document.getElementById('timeInfo').innerText = `Restored in ${data.processing_time_seconds}s`;
+        document.getElementById('timeInfo').innerText = `Restored in ${elapsed}s`;
 
         // Reset slider to middle
         beforeWrapper.style.width = '50%';

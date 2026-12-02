@@ -56,8 +56,6 @@ for d in (UPLOADS_DIR, OUTPUTS_DIR, MODELS_DIR, STATIC_DIR):
 
 API_KEY = ""  # Open access - no API key required
 MAX_CONCURRENT_JOBS = int(os.getenv("MAX_CONCURRENT_JOBS", "1"))
-DEFAULT_MEMORY_STRATEGY = os.getenv("FACEFUSION_MEMORY_STRATEGY", "tolerant")
-
 # Detect best default execution providers automatically
 AVAILABLE_PROVIDERS = get_available_execution_providers()
 if "cuda" in AVAILABLE_PROVIDERS:
@@ -66,6 +64,11 @@ elif "directml" in AVAILABLE_PROVIDERS:
     DEFAULT_PROVIDERS = ["directml", "cpu"]
 else:
     DEFAULT_PROVIDERS = ["cpu"]
+
+DEFAULT_MEMORY_STRATEGY = os.getenv(
+    "FACEFUSION_MEMORY_STRATEGY",
+    "strict" if "directml" in DEFAULT_PROVIDERS else "tolerant",
+)
 
 # ------------------------------------------------------------------------------
 # In-Memory Job Store & Async Worker Queue
@@ -595,22 +598,12 @@ async def get_enhancement_info():
 
 @app.post("/api/v1/enhance/photo", tags=["Photo Enhancement"])
 async def enhance_photo_instant(
-    request: Request,
     file: UploadFile = File(..., description="Photo to restore and enhance (.jpg, .jpeg, .png, .webp, .bmp)"),
-    api_key: Optional[str] = Form(None, description="API Key (can also be passed in X-API-Key header)"),
-    face_enhancer_model: str = Form("gfpgan_1.4", description="Face restoration model"),
-    face_enhancer_blend: int = Form(80, description="Enhancement blend percentage (0-100)"),
-    colorize: bool = Form(False, description="Enable photo colorization for B&W photos (DDColor)"),
-    vibrance_boost: bool = Form(False, description="Enable smart color vibrance and dynamic contrast boost"),
-    beauty_retouch: bool = Form(False, description="Enable gentle skin smoothing and blemish softening"),
-    upscale: bool = Form(False, description="Enable whole-image super-resolution (SPAN x4)"),
-    response_format: Literal["json", "file", "base64"] = Form("json"),
-    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
 ):
     """
     **Instant Photo Restoration & Enhancement Endpoint.**
-    Upload an old, blurry, or low-resolution photo.
-    Restores facial details (GFPGAN), optionally colorizes B&W photos, and upscales resolution.
+    Upload a photo to colorize, restore faces (GFPGAN), enhance skin/vibrance, and 4x upscale.
+    Returns the enhanced image file directly.
     """
     job_id = f"photo_{uuid.uuid4().hex[:12]}"
     target_path = save_upload_file(file, f"{job_id}_raw")
@@ -649,24 +642,7 @@ async def enhance_photo_instant(
     output_filename = f"{job_id}_enhanced{target_ext}"
     output_path = str(OUTPUTS_DIR / output_filename)
 
-    # Normalize flags from Form
-    is_colorize = str(colorize).lower() in ("true", "1", "yes", "on")
-    is_upscale = str(upscale).lower() in ("true", "1", "yes", "on")
-    is_vibrance = str(vibrance_boost).lower() in ("true", "1", "yes", "on")
-    is_beauty = str(beauty_retouch).lower() in ("true", "1", "yes", "on")
-
-    # All-in-One Mode: Colorize automatically activates skin beauty retouch, vibrance pop, and 4x HD upscale
-    if is_colorize:
-        is_upscale = True
-        is_vibrance = True
-        is_beauty = True
-
-    processors = []
-    if is_colorize:
-        processors.append("frame_colorizer")
-    processors.append("face_enhancer")
-    if is_upscale:
-        processors.append("frame_enhancer")
+    processors = ["frame_colorizer", "face_enhancer", "frame_enhancer"]
 
     job_params = {
         "source_path": None,
@@ -674,8 +650,8 @@ async def enhance_photo_instant(
         "output_path": output_path,
         "processors": processors,
         "face_selector_mode": "many",
-        "face_enhancer_model": face_enhancer_model,
-        "face_enhancer_blend": face_enhancer_blend,
+        "face_enhancer_model": "gfpgan_1.4",
+        "face_enhancer_blend": 80,
         "frame_colorizer_model": "ddcolor",
         "frame_enhancer_model": "span_kendata_x4",
     }
@@ -687,30 +663,12 @@ async def enhance_photo_instant(
         status_code = status.HTTP_403_FORBIDDEN if result.get("error_code") == 3 else status.HTTP_422_UNPROCESSABLE_ENTITY
         raise HTTPException(status_code=status_code, detail=result)
 
-    # Post-process: Optional Skin Beauty Retouch & Color Vibrance Boost
-    if (is_beauty or is_vibrance) and os.path.isfile(output_path):
-        await asyncio.to_thread(enhance_beauty_and_vibrance, output_path, is_beauty, is_vibrance)
+    # Post-process: Skin Beauty Retouch & Color Vibrance Boost
+    if os.path.isfile(output_path):
+        await asyncio.to_thread(enhance_beauty_and_vibrance, output_path, True, True)
 
-    if response_format == "file":
-        media_type = "image/png" if target_ext == ".png" else "image/jpeg"
-        return FileResponse(output_path, media_type=media_type, filename=output_filename)
-
-    base_url = str(request.base_url).rstrip("/")
-    payload: Dict[str, Any] = {
-        "job_id": job_id,
-        "status": "completed",
-        "processing_time_seconds": result["processing_time_seconds"],
-        "download_url": f"{base_url}/outputs/{output_filename}",
-        "relative_url": f"/outputs/{output_filename}",
-        "original_url": f"{base_url}/uploads/{Path(target_path).name}",
-        "processors": processors,
-    }
-
-    if response_format == "base64":
-        with open(output_path, "rb") as f:
-            payload["image_base64"] = base64.b64encode(f.read()).decode("utf-8")
-
-    return JSONResponse(content=payload)
+    media_type = "image/png" if target_ext == ".png" else "image/jpeg"
+    return FileResponse(output_path, media_type=media_type, filename=output_filename)
 
 
 @app.post("/api/v1/swap/image", tags=["Instant Face Swap"], dependencies=[Depends(verify_api_key)])
